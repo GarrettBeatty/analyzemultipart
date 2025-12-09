@@ -14,38 +14,76 @@ import matplotlib.patches as mpatches
 from matplotlib.gridspec import GridSpec
 import numpy as np
 
-def parse_timestamps_and_parts(logfile):
-    """Parse log file to extract actual timestamps and part completion data"""
-    
-    data = {
-        'disk_writes': [],
-        'part_completions': [],
-        'start_time': None,
-        'end_time': None,
-        'unmatched_writes': []
-    }
+def detect_download_mode(logfile):
+    """Detect whether this is a file download or streaming download"""
+    file_mode_markers = 0
+    streaming_mode_markers = 0
     
     with open(logfile, 'r', encoding='utf-8') as f:
         for line in f:
+            if 'FilePartDataHandler:' in line and 'Successfully wrote' in line:
+                file_mode_markers += 1
+            if 'BufferedMultipartStream: ReadAsync completed' in line or \
+               'PartBufferManager.ReadFromCurrentPart: Read' in line:
+                streaming_mode_markers += 1
+            
+            # Early exit if we have enough evidence
+            if file_mode_markers > 5:
+                return 'file'
+            if streaming_mode_markers > 5:
+                return 'streaming'
+    
+    # Fallback based on what we found
+    if file_mode_markers > streaming_mode_markers:
+        return 'file'
+    elif streaming_mode_markers > 0:
+        return 'streaming'
+    else:
+        return 'unknown'
+
+def parse_timestamps_and_parts(logfile):
+    """Parse log file to extract actual timestamps and part completion data"""
+    
+    # Detect download mode
+    mode = detect_download_mode(logfile)
+    print(f"Detected download mode: {mode.upper()}")
+    
+    data = {
+        'disk_writes': [],  # Will be renamed to 'parts' for unified handling
+        'part_completions': [],
+        'http_slot_events': [],
+        'buffer_capacity_events': [],
+        'start_time': None,
+        'end_time': None,
+        'unmatched_writes': [],
+        'mode': mode
+    }
+    
+    # Track streaming parts in progress
+    streaming_parts = {}  # part_num -> {start_time, bytes_accumulated, last_timestamp}
+    
+    with open(logfile, 'r', encoding='utf-8') as f:
+        for line in f:
+            # ============ FILE MODE PARSING ============
             # Look for disk write complete messages with timestamps
-            # NEW FORMAT: FilePartDataHandler: [Part 45] Successfully wrote 8,388,608 bytes at offset 377,487,360
-            # Also match completion message to get timing: FilePartDataHandler: [Part 45] File write completed successfully
-            match = re.search(r'\|(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\|.*?FilePartDataHandler:.*?\[Part (\d+)\] Successfully wrote ([\d,]+) bytes at offset ([\d,]+)', line)
-            if match:
-                timestamp_str = match.group(1)
+            # FORMAT: FilePartDataHandler: [Part 45] Successfully wrote 8,388,608 bytes at offset 377,487,360
+            file_match = re.search(r'\|(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\|.*?FilePartDataHandler:.*?\[Part (\d+)\] Successfully wrote ([\d,]+) bytes at offset ([\d,]+)', line)
+            if file_match:
+                timestamp_str = file_match.group(1)
                 timestamp = datetime.strptime(timestamp_str, '%Y-%m-%dT%H:%M:%S.%fZ')
-                part_number = int(match.group(2))
-                bytes_written = int(match.group(3).replace(',', ''))
-                offset = int(match.group(4).replace(',', ''))
+                part_number = int(file_match.group(2))
+                bytes_written = int(file_match.group(3).replace(',', ''))
+                offset = int(file_match.group(4).replace(',', ''))
                 
-                # Store write event - we'll calculate duration/throughput from start/end timestamps
+                # Store file write event
                 data['disk_writes'].append({
                     'timestamp': timestamp,
                     'bytes': bytes_written,
                     'offset': offset,
                     'part': part_number,
                     'duration_s': None,  # Will be calculated from start/end timestamps
-                    'throughput_mbs': None  # Will be calculated from bytes/duration
+                    'throughput_mbs': None,  # Will be calculated from bytes/duration
+                    'mode': 'file'
                 })
                 
                 if data['start_time'] is None or timestamp < data['start_time']:
@@ -53,20 +91,232 @@ def parse_timestamps_and_parts(logfile):
                 if data['end_time'] is None or timestamp > data['end_time']:
                     data['end_time'] = timestamp
             
-            # Look for part start messages to calculate duration
+            # FILE MODE: Look for part start messages to calculate duration
             # Format: FilePartDataHandler: [Part 23] Writing 8,388,608 bytes to file at offset 377,487,360
-            start_match = re.search(r'\|(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\|.*?FilePartDataHandler:.*?\[Part (\d+)\] Writing ([\d,]+) bytes to file at offset ([\d,]+)', line)
-            if start_match:
-                timestamp_str = start_match.group(1)
+            file_start_match = re.search(r'\|(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\|.*?FilePartDataHandler:.*?\[Part (\d+)\] Writing ([\d,]+) bytes to file at offset ([\d,]+)', line)
+            if file_start_match:
+                timestamp_str = file_start_match.group(1)
                 timestamp = datetime.strptime(timestamp_str, '%Y-%m-%dT%H:%M:%S.%fZ')
-                part_num = int(start_match.group(2))
+                part_num = int(file_start_match.group(2))
                 
                 # Store part start time
                 data['part_completions'].append({
                     'timestamp': timestamp,
                     'part': part_num,
-                    'type': 'start'
+                    'type': 'start',
+                    'mode': 'file'
                 })
+            
+            # ============ STREAMING MODE PARSING ============
+            # Track when parts start being processed
+            # Format: PartBufferManager.ReadFromCurrentPart: Expecting part X
+            stream_expect_match = re.search(r'\|(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\|.*?PartBufferManager\.ReadFromCurrentPart: Expecting part (\d+)', line)
+            if stream_expect_match:
+                timestamp_str = stream_expect_match.group(1)
+                timestamp = datetime.strptime(timestamp_str, '%Y-%m-%dT%H:%M:%S.%fZ')
+                part_num = int(stream_expect_match.group(2))
+                
+                # Initialize tracking for this part if not already started
+                if part_num not in streaming_parts:
+                    streaming_parts[part_num] = {
+                        'start_time': timestamp,
+                        'bytes_accumulated': 0,
+                        'last_timestamp': timestamp
+                    }
+                    
+                    # Also add to part_completions for compatibility
+                    data['part_completions'].append({
+                        'timestamp': timestamp,
+                        'part': part_num,
+                        'type': 'start',
+                        'mode': 'streaming'
+                    })
+                    
+                    if data['start_time'] is None or timestamp < data['start_time']:
+                        data['start_time'] = timestamp
+            
+            # Track bytes read from parts
+            # Format: BufferedDataSource: [Part X] Read complete (BytesRead=Y, NewPosition=Z, RemainingBytes=W, IsComplete=True/False)
+            stream_read_match = re.search(r'\|(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\|.*?BufferedDataSource:.*?\[Part (\d+)\] Read complete \(BytesRead=([\d,]+), NewPosition=([\d,]+), RemainingBytes=([\d,]+), IsComplete=(True|False)\)', line)
+            if stream_read_match:
+                timestamp_str = stream_read_match.group(1)
+                timestamp = datetime.strptime(timestamp_str, '%Y-%m-%dT%H:%M:%S.%fZ')
+                part_num = int(stream_read_match.group(2))
+                bytes_read = int(stream_read_match.group(3).replace(',', ''))
+                is_complete = stream_read_match.group(6) == 'True'
+                
+                # Update or initialize part tracking
+                if part_num not in streaming_parts:
+                    streaming_parts[part_num] = {
+                        'start_time': timestamp,
+                        'bytes_accumulated': 0,
+                        'last_timestamp': timestamp
+                    }
+                
+                streaming_parts[part_num]['bytes_accumulated'] += bytes_read
+                streaming_parts[part_num]['last_timestamp'] = timestamp
+                
+                # If part is complete, create a completion record
+                if is_complete:
+                    part_data = streaming_parts[part_num]
+                    duration = (timestamp - part_data['start_time']).total_seconds()
+                    
+                    if duration > 0:
+                        throughput_mbs = (part_data['bytes_accumulated'] / (1024 * 1024)) / duration
+                    else:
+                        throughput_mbs = 0.0
+                    
+                    data['disk_writes'].append({
+                        'timestamp': timestamp,
+                        'bytes': part_data['bytes_accumulated'],
+                        'offset': None,  # Not applicable for streaming
+                        'part': part_num,
+                        'duration_s': duration,
+                        'throughput_mbs': throughput_mbs,
+                        'mode': 'streaming'
+                    })
+                    
+                    # Clean up
+                    del streaming_parts[part_num]
+                    
+                    if data['end_time'] is None or timestamp > data['end_time']:
+                        data['end_time'] = timestamp
+            
+            # Parse HTTP slot events
+            # Format: MultipartDownloadManager: [Part X] Waiting for HTTP concurrency slot (Available: A/B)
+            http_wait_match = re.search(r'\|(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\|.*?MultipartDownloadManager:.*?\[Part (\d+)\] Waiting for HTTP concurrency slot \(Available: (\d+)/(\d+)\)', line)
+            if http_wait_match:
+                timestamp_str = http_wait_match.group(1)
+                timestamp = datetime.strptime(timestamp_str, '%Y-%m-%dT%H:%M:%S.%fZ')
+                part_num = int(http_wait_match.group(2))
+                available = int(http_wait_match.group(3))
+                total = int(http_wait_match.group(4))
+                
+                data['http_slot_events'].append({
+                    'timestamp': timestamp,
+                    'part': part_num,
+                    'event': 'wait',
+                    'available': available,
+                    'total': total,
+                    'in_use': total - available
+                })
+                
+                if data['start_time'] is None or timestamp < data['start_time']:
+                    data['start_time'] = timestamp
+                if data['end_time'] is None or timestamp > data['end_time']:
+                    data['end_time'] = timestamp
+            
+            # Format: MultipartDownloadManager: [Part X] HTTP concurrency slot acquired
+            http_acquired_match = re.search(r'\|(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\|.*?MultipartDownloadManager:.*?\[Part (\d+)\] HTTP concurrency slot acquired', line)
+            if http_acquired_match:
+                timestamp_str = http_acquired_match.group(1)
+                timestamp = datetime.strptime(timestamp_str, '%Y-%m-%dT%H:%M:%S.%fZ')
+                part_num = int(http_acquired_match.group(2))
+                
+                data['http_slot_events'].append({
+                    'timestamp': timestamp,
+                    'part': part_num,
+                    'event': 'acquired',
+                    'available': None,  # Will be calculated
+                    'total': None,
+                    'in_use': None
+                })
+                
+                if data['start_time'] is None or timestamp < data['start_time']:
+                    data['start_time'] = timestamp
+                if data['end_time'] is None or timestamp > data['end_time']:
+                    data['end_time'] = timestamp
+            
+            # Format: MultipartDownloadManager: [Part X] HTTP concurrency slot released (Available: C/D)
+            http_released_match = re.search(r'\|(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\|.*?MultipartDownloadManager:.*?\[Part (\d+)\] HTTP concurrency slot released \(Available: (\d+)/(\d+)\)', line)
+            if http_released_match:
+                timestamp_str = http_released_match.group(1)
+                timestamp = datetime.strptime(timestamp_str, '%Y-%m-%dT%H:%M:%S.%fZ')
+                part_num = int(http_released_match.group(2))
+                available = int(http_released_match.group(3))
+                total = int(http_released_match.group(4))
+                
+                data['http_slot_events'].append({
+                    'timestamp': timestamp,
+                    'part': part_num,
+                    'event': 'released',
+                    'available': available,
+                    'total': total,
+                    'in_use': total - available
+                })
+                
+                if data['start_time'] is None or timestamp < data['start_time']:
+                    data['start_time'] = timestamp
+                if data['end_time'] is None or timestamp > data['end_time']:
+                    data['end_time'] = timestamp
+            
+            # Parse buffer capacity events
+            # Format: PartBufferManager: Waiting for buffer space (Available slots before wait: X)
+            buffer_wait_match = re.search(r'\|(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\|.*?PartBufferManager: Waiting for buffer space \(Available slots before wait: (\d+)\)', line)
+            if buffer_wait_match:
+                timestamp_str = buffer_wait_match.group(1)
+                timestamp = datetime.strptime(timestamp_str, '%Y-%m-%dT%H:%M:%S.%fZ')
+                available = int(buffer_wait_match.group(2))
+                
+                data['buffer_capacity_events'].append({
+                    'timestamp': timestamp,
+                    'event': 'wait',
+                    'available': available,
+                    'total': None,  # Will be inferred from max seen
+                    'in_use': None
+                })
+                
+                if data['start_time'] is None or timestamp < data['start_time']:
+                    data['start_time'] = timestamp
+                if data['end_time'] is None or timestamp > data['end_time']:
+                    data['end_time'] = timestamp
+            
+            # Format: PartBufferManager: Buffer space acquired (Available slots after acquire: X)
+            buffer_acquired_match = re.search(r'\|(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\|.*?PartBufferManager: Buffer space acquired \(Available slots after acquire: (\d+)\)', line)
+            if buffer_acquired_match:
+                timestamp_str = buffer_acquired_match.group(1)
+                timestamp = datetime.strptime(timestamp_str, '%Y-%m-%dT%H:%M:%S.%fZ')
+                available = int(buffer_acquired_match.group(2))
+                
+                data['buffer_capacity_events'].append({
+                    'timestamp': timestamp,
+                    'event': 'acquired',
+                    'available': available,
+                    'total': None,
+                    'in_use': None
+                })
+                
+                if data['start_time'] is None or timestamp < data['start_time']:
+                    data['start_time'] = timestamp
+                if data['end_time'] is None or timestamp > data['end_time']:
+                    data['end_time'] = timestamp
+            
+            # Format: PartBufferManager: Buffer space released (Available slots after release: X)
+            buffer_released_match = re.search(r'\|(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\|.*?PartBufferManager: Buffer space released \(Available slots after release: (\d+)\)', line)
+            if buffer_released_match:
+                timestamp_str = buffer_released_match.group(1)
+                timestamp = datetime.strptime(timestamp_str, '%Y-%m-%dT%H:%M:%S.%fZ')
+                available = int(buffer_released_match.group(2))
+                
+                data['buffer_capacity_events'].append({
+                    'timestamp': timestamp,
+                    'event': 'released',
+                    'available': available,
+                    'total': None,
+                    'in_use': None
+                })
+                
+                if data['start_time'] is None or timestamp < data['start_time']:
+                    data['start_time'] = timestamp
+                if data['end_time'] is None or timestamp > data['end_time']:
+                    data['end_time'] = timestamp
+    
+    # Infer total slots for buffer capacity events
+    if data['buffer_capacity_events']:
+        max_available = max(event['available'] for event in data['buffer_capacity_events'])
+        for event in data['buffer_capacity_events']:
+            event['total'] = max_available + 1  # Max seen + 1 to account for in-use
+            event['in_use'] = event['total'] - event['available']
     
     # Calculate duration and throughput for each part by matching start/end times
     part_starts = {pc['part']: pc['timestamp'] for pc in data['part_completions'] if pc.get('type') == 'start'}
@@ -527,7 +777,16 @@ Total Gaps Detected (>1s): {len(gaps)}
     print(f"✓ Saved Gantt chart to: {output_file}")
 
 def create_concurrency_chart(data, output_file='concurrency_chart.png'):
-    """Create a chart showing how many parts were actively downloading at each moment"""
+    """Create a chart showing data processing concurrency (disk writes for FILE mode, consumer reads for STREAMING mode)
+    
+    This chart tracks how many parts are actively being processed by the application:
+    - FILE MODE: Number of parts actively being written to disk
+    - STREAMING MODE: Number of parts actively being consumed/read by application
+    
+    Note: This is DIFFERENT from HTTP download concurrency (see slot_tracking.png for HTTP concurrency).
+    This chart helps identify if the bottleneck is in data processing (disk I/O or consumer speed)
+    versus network downloads.
+    """
     
     if not data['disk_writes'] or not data['start_time']:
         print("No data for concurrency chart")
@@ -539,6 +798,8 @@ def create_concurrency_chart(data, output_file='concurrency_chart.png'):
     if not writes:
         print("No part data for concurrency chart")
         return
+    
+    mode = data.get('mode', 'unknown')
     
     # Calculate start and end times
     events = []
@@ -571,7 +832,7 @@ def create_concurrency_chart(data, output_file='concurrency_chart.png'):
             marker='o', markersize=4, alpha=0.7)
     ax1.fill_between(times, 0, concurrency_levels, alpha=0.3, color='#3498db')
     
-    # Highlight zero concurrency (hangs)
+    # Highlight zero concurrency (processing gaps)
     zero_periods = []
     in_zero_period = False
     zero_start = None
@@ -588,15 +849,25 @@ def create_concurrency_chart(data, output_file='concurrency_chart.png'):
     for start, end in zero_periods:
         if end - start > 1.0:  # Only highlight gaps > 1s
             ax1.axvspan(start, end, alpha=0.3, color='red', linestyle='--')
-            ax1.text((start + end) / 2, 0.5, f'HANG\n{end-start:.1f}s',
+            ax1.text((start + end) / 2, 0.5, f'GAP\n{end-start:.1f}s',
                     ha='center', va='center', fontsize=9,
                     bbox=dict(boxstyle='round,pad=0.3', facecolor='red', alpha=0.8),
                     color='white', fontweight='bold')
     
+    # Mode-specific labels
+    if mode == 'file':
+        ylabel = 'Number of Parts Being Written to Disk'
+        title = 'Data Processing Concurrency - FILE MODE: Disk Write Operations'
+    elif mode == 'streaming':
+        ylabel = 'Number of Parts Being Consumed by Application'
+        title = 'Data Processing Concurrency - STREAMING MODE: Consumer Read Operations'
+    else:
+        ylabel = 'Number of Active Processing Operations'
+        title = 'Data Processing Concurrency Over Time'
+    
     ax1.set_xlabel('Time from Start (seconds)', fontsize=12, fontweight='bold')
-    ax1.set_ylabel('Number of Active Downloads', fontsize=12, fontweight='bold')
-    ax1.set_title('Download Concurrency Over Time - ZEROS INDICATE HANGS', 
-                 fontsize=14, fontweight='bold')
+    ax1.set_ylabel(ylabel, fontsize=12, fontweight='bold')
+    ax1.set_title(title, fontsize=14, fontweight='bold')
     ax1.grid(True, alpha=0.3)
     ax1.set_ylim(bottom=-0.5)
     
@@ -616,14 +887,28 @@ def create_concurrency_chart(data, output_file='concurrency_chart.png'):
     zero_time = level_times[0]
     zero_percentage = (zero_time / total_time) * 100 if total_time > 0 else 0
     
+    # Mode-specific descriptions
+    if mode == 'file':
+        what_this_measures = "disk write operations"
+        comparison_note = "Compare with slot_tracking.png to see HTTP download concurrency"
+    elif mode == 'streaming':
+        what_this_measures = "consumer read operations"
+        comparison_note = "Compare with slot_tracking.png to see HTTP download concurrency"
+    else:
+        what_this_measures = "processing operations"
+        comparison_note = "Compare with slot_tracking.png for HTTP concurrency"
+    
     stats = f"""
 ╔════════════════════════════════════════════════════════════════════╗
-║                     CONCURRENCY STATISTICS                         ║
+║              DATA PROCESSING CONCURRENCY STATISTICS                ║
 ╚════════════════════════════════════════════════════════════════════╝
 
-Maximum Concurrency:     {max_concurrency} simultaneous downloads
-Average Concurrency:     {avg_concurrency:.2f} downloads
-Total Zero Periods:      {len([p for p in zero_periods if p[1]-p[0] > 1.0])} hangs
+MODE: {mode.upper()}
+Measuring: {what_this_measures}
+
+Maximum Concurrency:     {max_concurrency} simultaneous operations
+Average Concurrency:     {avg_concurrency:.2f} operations
+Total Zero Periods:      {len([p for p in zero_periods if p[1]-p[0] > 1.0])} gaps
 Time at Zero:            {zero_time:.1f}s ({zero_percentage:.1f}% of total)
 
 Concurrency Level Distribution:
@@ -633,7 +918,13 @@ Concurrency Level Distribution:
         time_at_level = level_times[level]
         percentage = (time_at_level / total_time) * 100
         bar = '█' * int(percentage / 2)
-        stats += f"  {level} downloads: {time_at_level:6.1f}s ({percentage:5.1f}%) {bar}\n"
+        stats += f"  {level} operations: {time_at_level:6.1f}s ({percentage:5.1f}%) {bar}\n"
+    
+    stats += f"\n💡 BOTTLENECK ANALYSIS:\n"
+    stats += f"   {comparison_note}\n"
+    stats += f"   \n"
+    stats += f"   • If HTTP slots maxed but processing low → Consumer/disk bottleneck\n"
+    stats += f"   • If processing high but HTTP not maxed → Network bottleneck\n"
     
     ax2.text(0.05, 0.95, stats, transform=ax2.transAxes, fontsize=10,
             verticalalignment='top', family='monospace',
@@ -1057,6 +1348,244 @@ def create_performance_heatmap(data, output_file='performance_heatmap.png'):
     plt.savefig(output_file, dpi=150, bbox_inches='tight')
     print(f"✓ Saved performance heatmap to: {output_file}")
 
+def create_slot_tracking_chart(data, output_file='slot_tracking.png'):
+    """Create charts showing HTTP slots and buffer capacity utilization over time"""
+    
+    if not data['http_slot_events'] and not data['buffer_capacity_events']:
+        print("No slot tracking data found")
+        return
+    
+    if not data['start_time']:
+        print("No start time found for slot tracking")
+        return
+    
+    fig = plt.figure(figsize=(20, 14))
+    gs = GridSpec(3, 1, figure=fig, hspace=0.4, height_ratios=[1, 1, 1])
+    
+    # 1. HTTP Slots Over Time
+    ax1 = fig.add_subplot(gs[0])
+    
+    if data['http_slot_events']:
+        # Build timeline of HTTP slot usage
+        http_events = sorted(data['http_slot_events'], key=lambda x: x['timestamp'])
+        
+        # Track slot usage over time by replaying events
+        times = []
+        slots_in_use = []
+        current_in_use = 0
+        total_slots = None
+        
+        for event in http_events:
+            rel_time = (event['timestamp'] - data['start_time']).total_seconds()
+            times.append(rel_time)
+            
+            if event['event'] == 'wait' and event['in_use'] is not None:
+                current_in_use = event['in_use']
+                if total_slots is None and event['total'] is not None:
+                    total_slots = event['total']
+            elif event['event'] == 'acquired':
+                current_in_use += 1
+            elif event['event'] == 'released' and event['in_use'] is not None:
+                current_in_use = event['in_use']
+                if total_slots is None and event['total'] is not None:
+                    total_slots = event['total']
+            
+            slots_in_use.append(current_in_use)
+        
+        if times and total_slots:
+            # Plot HTTP slots
+            ax1.plot(times, slots_in_use, linewidth=2.5, color='#e74c3c', marker='o', 
+                    markersize=3, alpha=0.8, label=f'HTTP Slots In Use (max={total_slots})')
+            ax1.fill_between(times, 0, slots_in_use, alpha=0.3, color='#e74c3c')
+            ax1.axhline(total_slots, color='red', linestyle='--', linewidth=2, 
+                       label=f'Max HTTP Slots ({total_slots})')
+            
+            # Highlight when slots maxed out
+            max_usage_periods = []
+            in_max = False
+            max_start = None
+            
+            for i, (t, usage) in enumerate(zip(times, slots_in_use)):
+                if usage == total_slots and not in_max:
+                    max_start = t
+                    in_max = True
+                elif usage < total_slots and in_max:
+                    if t - max_start > 1.0:  # Only highlight if > 1s
+                        max_usage_periods.append((max_start, t))
+                    in_max = False
+            
+            for start, end in max_usage_periods:
+                ax1.axvspan(start, end, alpha=0.2, color='orange')
+                ax1.text((start + end) / 2, total_slots * 0.9, 
+                        f'MAX\n{end-start:.1f}s',
+                        ha='center', va='center', fontsize=8,
+                        bbox=dict(boxstyle='round,pad=0.3', facecolor='orange', alpha=0.7),
+                        fontweight='bold')
+            
+            ax1.set_xlabel('Time from Start (seconds)', fontsize=11, fontweight='bold')
+            ax1.set_ylabel('HTTP Slots In Use', fontsize=11, fontweight='bold')
+            ax1.set_title('HTTP Concurrency Slots Over Time - Orange = Maxed Out', 
+                         fontsize=13, fontweight='bold')
+            ax1.legend(fontsize=10)
+            ax1.grid(True, alpha=0.3)
+            ax1.set_ylim(bottom=-0.5, top=total_slots + 1)
+    else:
+        ax1.text(0.5, 0.5, 'No HTTP slot tracking data available', 
+                ha='center', va='center', fontsize=14, transform=ax1.transAxes)
+        ax1.axis('off')
+    
+    # 2. Buffer Capacity Over Time
+    ax2 = fig.add_subplot(gs[1])
+    
+    if data['buffer_capacity_events']:
+        # Build timeline of buffer capacity usage
+        buffer_events = sorted(data['buffer_capacity_events'], key=lambda x: x['timestamp'])
+        
+        times = []
+        slots_in_use = []
+        current_in_use = 0
+        total_slots = None
+        
+        for event in buffer_events:
+            rel_time = (event['timestamp'] - data['start_time']).total_seconds()
+            times.append(rel_time)
+            
+            if event['in_use'] is not None:
+                current_in_use = event['in_use']
+            
+            if total_slots is None and event['total'] is not None:
+                total_slots = event['total']
+            
+            # Track changes based on event type
+            if event['event'] == 'acquired':
+                current_in_use += 1
+            elif event['event'] == 'released':
+                current_in_use -= 1
+                if current_in_use < 0:
+                    current_in_use = 0
+            
+            slots_in_use.append(current_in_use)
+        
+        if times and total_slots:
+            # Plot buffer capacity
+            ax2.plot(times, slots_in_use, linewidth=2.5, color='#3498db', marker='o', 
+                    markersize=3, alpha=0.8, label=f'Buffer Slots In Use (max={total_slots})')
+            ax2.fill_between(times, 0, slots_in_use, alpha=0.3, color='#3498db')
+            ax2.axhline(total_slots, color='blue', linestyle='--', linewidth=2, 
+                       label=f'Max Buffer Slots ({total_slots})')
+            
+            # Highlight when buffer maxed out
+            max_usage_periods = []
+            in_max = False
+            max_start = None
+            
+            for i, (t, usage) in enumerate(zip(times, slots_in_use)):
+                if usage == total_slots and not in_max:
+                    max_start = t
+                    in_max = True
+                elif usage < total_slots and in_max:
+                    if t - max_start > 1.0:
+                        max_usage_periods.append((max_start, t))
+                    in_max = False
+            
+            for start, end in max_usage_periods:
+                ax2.axvspan(start, end, alpha=0.2, color='orange')
+                ax2.text((start + end) / 2, total_slots * 0.9,
+                        f'FULL\n{end-start:.1f}s',
+                        ha='center', va='center', fontsize=8,
+                        bbox=dict(boxstyle='round,pad=0.3', facecolor='orange', alpha=0.7),
+                        fontweight='bold')
+            
+            ax2.set_xlabel('Time from Start (seconds)', fontsize=11, fontweight='bold')
+            ax2.set_ylabel('Buffer Slots In Use', fontsize=11, fontweight='bold')
+            ax2.set_title('Buffer Capacity (MaxInMemoryParts) Over Time - Orange = Buffer Full', 
+                         fontsize=13, fontweight='bold')
+            ax2.legend(fontsize=10)
+            ax2.grid(True, alpha=0.3)
+            ax2.set_ylim(bottom=-0.5, top=total_slots + 1)
+    else:
+        ax2.text(0.5, 0.5, 'No buffer capacity tracking data available', 
+                ha='center', va='center', fontsize=14, transform=ax2.transAxes)
+        ax2.axis('off')
+    
+    # 3. Statistics Summary
+    ax3 = fig.add_subplot(gs[2])
+    ax3.axis('off')
+    
+    stats = "╔═══════════════════════════════════════════════════════════════════════╗\n"
+    stats += "║                     SLOT TRACKING STATISTICS                         ║\n"
+    stats += "╚═══════════════════════════════════════════════════════════════════════╝\n\n"
+    
+    if data['http_slot_events']:
+        http_events = sorted(data['http_slot_events'], key=lambda x: x['timestamp'])
+        total_http = next((e['total'] for e in http_events if e.get('total')), None)
+        
+        stats += f"HTTP SLOTS:\n"
+        stats += f"  Total Available:     {total_http if total_http else 'N/A'}\n"
+        stats += f"  Total Events:        {len(http_events)}\n"
+        
+        wait_events = [e for e in http_events if e['event'] == 'wait']
+        acquired_events = [e for e in http_events if e['event'] == 'acquired']
+        released_events = [e for e in http_events if e['event'] == 'released']
+        
+        stats += f"  Wait Events:         {len(wait_events)}\n"
+        stats += f"  Acquired Events:     {len(acquired_events)}\n"
+        stats += f"  Released Events:     {len(released_events)}\n"
+        
+        # Calculate max utilization
+        max_in_use = max((e['in_use'] for e in http_events if e.get('in_use') is not None), default=0)
+        if total_http:
+            max_utilization = (max_in_use / total_http) * 100
+            stats += f"  Peak Utilization:    {max_in_use}/{total_http} ({max_utilization:.1f}%)\n"
+    
+    if data['buffer_capacity_events']:
+        buffer_events = sorted(data['buffer_capacity_events'], key=lambda x: x['timestamp'])
+        total_buffer = next((e['total'] for e in buffer_events if e.get('total')), None)
+        
+        stats += f"\nBUFFER CAPACITY:\n"
+        stats += f"  Total Available:     {total_buffer if total_buffer else 'N/A'}\n"
+        stats += f"  Total Events:        {len(buffer_events)}\n"
+        
+        wait_events = [e for e in buffer_events if e['event'] == 'wait']
+        acquired_events = [e for e in buffer_events if e['event'] == 'acquired']
+        released_events = [e for e in buffer_events if e['event'] == 'released']
+        
+        stats += f"  Wait Events:         {len(wait_events)}\n"
+        stats += f"  Acquired Events:     {len(acquired_events)}\n"
+        stats += f"  Released Events:     {len(released_events)}\n"
+        
+        # Calculate max utilization
+        max_in_use = max((e['in_use'] for e in buffer_events if e.get('in_use') is not None), default=0)
+        if total_buffer:
+            max_utilization = (max_in_use / total_buffer) * 100
+            stats += f"  Peak Utilization:    {max_in_use}/{total_buffer} ({max_utilization:.1f}%)\n"
+    
+    stats += "\nANALYSIS:\n"
+    
+    # Analyze coordination between HTTP and buffer
+    if data['http_slot_events'] and data['buffer_capacity_events']:
+        stats += "  ✓ Both HTTP and buffer tracking available\n"
+        stats += "    This allows analyzing coordination between\n"
+        stats += "    download concurrency and memory buffering.\n"
+    elif data['http_slot_events']:
+        stats += "  ⚠️  Only HTTP slot tracking available\n"
+        stats += "    Buffer capacity tracking not found in logs.\n"
+    elif data['buffer_capacity_events']:
+        stats += "  ⚠️  Only buffer capacity tracking available\n"
+        stats += "    HTTP slot tracking not found in logs.\n"
+    else:
+        stats += "  ⚠️  No slot tracking data available\n"
+    
+    ax3.text(0.05, 0.95, stats, transform=ax3.transAxes, fontsize=10,
+            verticalalignment='top', family='monospace',
+            bbox=dict(boxstyle='round', facecolor='lightgreen', alpha=0.8))
+    
+    fig.suptitle('RESOURCE SLOT TRACKING - HTTP CONCURRENCY & BUFFER CAPACITY', 
+                 fontsize=14, fontweight='bold', color='#2c3e50')
+    
+    plt.savefig(output_file, dpi=150, bbox_inches='tight')
+    print(f"✓ Saved slot tracking chart to: {output_file}")
+
 def print_console_summary(data):
     """Print a quick summary to console"""
     
@@ -1078,7 +1607,8 @@ def print_console_summary(data):
     print("\n" + "="*70)
     print("QUICK SUMMARY - HANGING PARTS DETECTION")
     print("="*70)
-    print(f"\nTotal Parts Analyzed: {len(writes)}")
+    print(f"\nDownload Mode: {data.get('mode', 'unknown').upper()}")
+    print(f"Total Parts Analyzed: {len(writes)}")
     print(f"Mean Duration: {mean_duration:.2f}s ± {std_duration:.2f}s")
     print(f"Hanging Threshold: {threshold:.2f}s")
     print(f"\nProblematic Parts Found:")
@@ -1094,6 +1624,18 @@ def print_console_summary(data):
     if data['start_time'] and data['end_time']:
         total_time = (data['end_time'] - data['start_time']).total_seconds()
         print(f"\nTotal Download Time: {total_time:.1f}s ({total_time/60:.1f} minutes)")
+    
+    # Mode-specific insights
+    if data.get('mode') == 'streaming':
+        print(f"\n💡 STREAMING MODE INSIGHTS:")
+        print(f"   - Analysis based on BufferedMultipartStream operations")
+        print(f"   - Throughput calculated from PartBufferManager read operations")
+        print(f"   - No disk I/O involved - data streamed directly to memory")
+    elif data.get('mode') == 'file':
+        print(f"\n💡 FILE MODE INSIGHTS:")
+        print(f"   - Analysis based on FilePartDataHandler operations")
+        print(f"   - Throughput calculated from disk write operations")
+        print(f"   - Data written to disk during download")
     
     print("="*70 + "\n")
 
@@ -1134,6 +1676,10 @@ def main():
     create_combined_throughput_chart(data)
     create_start_delay_chart(data)
     
+    # Slot tracking visualization
+    print("Generating resource slot tracking visualization...")
+    create_slot_tracking_chart(data)
+    
     print(f"\n{'='*70}")
     print("ANALYSIS COMPLETE!")
     print(f"{'='*70}")
@@ -1148,6 +1694,7 @@ def main():
     print("    6. gap_analysis.png            - Time gaps between part completions")
     print("    7. combined_throughput.png     - Total system throughput over time")
     print("    8. start_delay.png             - Start delays for each part")
+    print("    9. slot_tracking.png           - HTTP slots and buffer capacity over time")
     print()
 
 if __name__ == '__main__':
